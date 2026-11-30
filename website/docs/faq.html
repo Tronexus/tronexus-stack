@@ -115,7 +115,7 @@
           What does "hardened Ubuntu" mean exactly? <span class="arrow">+</span>
         </button>
         <div class="faq-answer">
-          The installer applies these hardening measures automatically: UFW firewall (only SSH, HTTP, HTTPS allowed), fail2ban (SSH brute force protection with automatic banning), SSH configuration hardening (no root login, no password auth, reduced grace time, no X11 forwarding), sysctl network hardening (no ICMP redirects, SYN cookie protection, kernel pointer restriction), and unattended-upgrades for automatic security patches. These are the same measures applied to professional server infrastructure.
+          The installer applies these hardening measures automatically: UFW firewall (only SSH, HTTP, HTTPS allowed), fail2ban (SSH brute-force protection, one-week bans; the installer tests the config and checks the service really runs), SSH configuration hardening in a drop-in that no cloud-init file can override (keys only, no root login, optional non-standard port, reduced grace time, no X11 forwarding), sysctl network hardening (no ICMP redirects, SYN cookie protection, kernel pointer restriction), and unattended-upgrades for automatic security patches. These are the same measures applied to professional server infrastructure.
         </div>
       </div>
 
@@ -124,7 +124,7 @@
           I ran the installer and now I can't SSH in. What happened? <span class="arrow">+</span>
         </button>
         <div class="faq-answer">
-          The installer disables SSH password authentication and sets <code>PermitRootLogin no</code>. If you did not have an SSH key configured before running the installer, you may be locked out. To recover: access the machine directly (console, KVM, or cloud provider's serial console), log in as root or via the hosting provider's rescue mode, and re-enable password authentication temporarily by editing <code>/etc/ssh/sshd_config</code> and running <code>systemctl restart sshd</code>. Then add your SSH public key to <code>~/.ssh/authorized_keys</code> before disabling password auth again.
+          The installer disables SSH password authentication and sets <code>PermitRootLogin no</code>. If you did not have an SSH key configured before running the installer, you may be locked out. To recover: access the machine directly (console, KVM, or cloud provider's serial console), log in as root or via the hosting provider's rescue mode, and add your SSH public key to <code>~/.ssh/authorized_keys</code>. Also check the port: if you chose another port than 22 in the wizard, connect with <code>ssh -p &lt;port&gt;</code> and make sure your router forwards it. The settings are in <code>/etc/ssh/sshd_config.d/00-tronexus-hardening.conf</code>; <code>sudo sshd -T | grep -E "^(port|passwordauthentication)"</code> shows what sshd actually uses. The installer now refuses to continue without a key unless you confirm.
         </div>
       </div>
 

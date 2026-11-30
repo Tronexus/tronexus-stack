@@ -84,13 +84,15 @@
         <h2 id="quick-install">Quick Install</h2>
         <p>On a fresh Ubuntu 24.04 machine, run:</p>
 
-        <pre><code>curl -fsSL https://tronexus.dev/install.sh | sudo bash</code></pre>
+        <pre><code>curl -fsSL https://tronexus.dev/install.sh -o install.sh && sudo bash install.sh</code></pre>
+        <p>Download the script first rather than piping it into <code>bash</code>: the wizard asks questions, and you can read the script before running it.</p>
 
         <p>The installer will:</p>
         <ul>
           <li>Verify Ubuntu 24.04 LTS</li>
           <li>Update system packages</li>
-          <li>Apply Ubuntu security hardening (UFW, fail2ban, SSH, sysctl, auto-updates)</li>
+          <li>Ask for the SSH port and check that you have an SSH key</li>
+          <li>Apply Ubuntu security hardening (UFW, fail2ban, SSH, sysctl, auto-updates) and verify it took effect</li>
           <li>Install Docker if not present</li>
           <li>Clone the Tronexus stack to <code>/opt/tronexus</code></li>
           <li>Run the configuration wizard</li>
@@ -99,7 +101,7 @@
         </ul>
 
         <div class="alert alert-warning">
-          <strong>SSH hardening note:</strong> The installer disables password authentication for SSH and sets <code>PermitRootLogin no</code>. Ensure you have an SSH key configured before running the installer, or you may lose access.
+          <strong>SSH hardening note:</strong> The installer disables password authentication and root login in <code>/etc/ssh/sshd_config.d/00-tronexus-hardening.conf</code>. That file sorts first, so it also beats cloud-init's <code>50-cloud-init.conf</code>, which turns password login back on in many cloud and VM images. Add your key before you install (<code>ssh-copy-id user@server</code>); the installer stops and asks if it finds none. If you pick a port other than 22, forward that port on your router and keep your current session open until <code>ssh -p &lt;port&gt;</code> works.
         </div>
 
         <h2 id="wizard">Configuration Wizard</h2>
@@ -109,6 +111,7 @@
           <thead><tr><th>Prompt</th><th>Example</th><th>Notes</th></tr></thead>
           <tbody>
             <tr><td>Domain</td><td><code>yourdomain.com</code></td><td>Your base domain. All subdomains derive from this.</td></tr>
+            <tr><td>SSH port</td><td><code>2222</code></td><td>Default: the current port. Asked first, during hardening. Port 22 draws constant brute-force attempts; another port cuts that noise.</td></tr>
             <tr><td>Timezone</td><td><code>Europe/Amsterdam</code></td><td>Used by n8n and monitoring.</td></tr>
             <tr><td>Postgres username</td><td><code>tronexus</code></td><td>Database user.</td></tr>
             <tr><td>Postgres password</td><td>—</td><td>Leave blank to auto-generate a secure password.</td></tr>

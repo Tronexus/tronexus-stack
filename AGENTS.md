@@ -18,7 +18,7 @@ stack that installs on a single Linux machine via Docker Compose (see `README.md
 |---|---|---|---|
 | tronexus-caddy | caddy:2 | Reverse proxy + automatic TLS (Let's Encrypt) | 80, 443 |
 | tronexus-auth | ./auth (build) | Custom auth API — Google OAuth + JWT | 8002 |
-| tronexus-postgres | postgres:16 | Database (auth, apps) | internal |
+| tronexus-postgres | postgres:16 (no Watchtower) | Database (auth, apps) | internal |
 | tronexus-redis | redis:7-alpine | Cache / rate-limiting | internal |
 | tronexus-ollama | ollama/ollama:latest (deliberate) | Local LLM inference (NVIDIA GPU) | 11434 |
 | tronexus-litellm | berriai/litellm:main-stable | Model gateway in front of Ollama/remote | 4000 |
@@ -32,6 +32,8 @@ stack that installs on a single Linux machine via Docker Compose (see `README.md
   patch/minor updates but never crosses a major boundary; Watchtower updates within
   that tag nightly. `open-webui` (minor tag) and `n8n` (exact) have no rolling tag and
   are bumped by hand after reading release notes; `ollama` stays on `latest` on purpose.
+- `postgres` carries `com.centurylinklabs.watchtower.enable=false`: the database is
+  updated by hand after a backup, never overnight.
 - Never reintroduce `latest`, `main` or `main-latest` for a pulled image. When adding a
   service, pick the major tag if the project publishes one, otherwise the exact version.
 
@@ -50,10 +52,30 @@ stack that installs on a single Linux machine via Docker Compose (see `README.md
   `OLLAMA_REMOTE_URL`. `litellm` (`litellm/config.yaml`) is the gateway; openwebui talks to
   it at `http://tronexus-litellm:4000`. Startup model: `OLLAMA_DEFAULT_MODEL`.
 
+## Host hardening (`scripts/install.sh`)
+- SSH settings live in **`/etc/ssh/sshd_config.d/00-tronexus-hardening.conf`**, never in
+  `sshd_config` itself. sshd keeps the first value it reads and includes the drop-ins at
+  the top, so cloud-init's `50-cloud-init.conf` (`PasswordAuthentication yes`) would beat
+  edits to the main file. The installer checks the result with `sshd -T`.
+- SSH port is a wizard question (`SSH_PORT`, default: the current port). Password login
+  is only disabled after confirming an authorised key exists (or the admin says so).
+- fail2ban `jail.local` must stay minimal and valid: a duplicate key makes fail2ban fail
+  to start with no other symptom. The sshd jail matches `_SYSTEMD_UNIT=ssh.service`
+  (Ubuntu's unit name), ignores localhost, bans for 1 week. The installer runs
+  `fail2ban-client -t` and stops if the service is not active afterwards.
+- No broad `NOPASSWD` sudo rules. If a cron job needs root, run it from root's crontab or
+  add a root-owned helper that takes no arguments.
+
 ## Monitoring (`monitor/monitor.sh`)
-- Daily cron (`0 18 * * *`) → Telegram report with an Ollama-generated summary. Checks
-  container health, per-container log errors (>50/24h), disk, fail2ban, backups, API-key
-  expiry, apt security updates, remote-inference reachability, and TLS scan volume.
+- Daily root cron (`0 18 * * *`) → Telegram. Report is `✅ Healthy` or `⚠️ Warning` with
+  one line per problem, plus `ℹ️` notes. No LLM summary, no statistics.
+- Checks: unhealthy/restarting containers, recurring error signatures, TLS scan spike,
+  disk > 80%, fail2ban (not running, > `F2B_BAN_THRESHOLD` bans, silent sshd jail),
+  SSH offering anything but `publickey` on `SSH_PORT` or a listener on 22, HTTPS
+  endpoints (resolved to 127.0.0.1), backup, API-key expiry, pending security updates,
+  Ollama reachable + `OLLAMA_DEFAULT_MODEL` installed, GPU temperature, LiteLLM master key.
+- Reboots: one by unattended-upgrades is a note; any other reboot is a warning. Container
+  logs are read from 10 minutes after boot, so shutdown noise is not reported.
 - **TLS scan volume:** public 443 gets constant background scanning that Caddy logs as
   `handshake error`. This noise is excluded from the generic error counter and instead
   trips a dedicated SECURITY alert only above **`HANDSHAKE_SCAN_THRESHOLD`** (`.env`,

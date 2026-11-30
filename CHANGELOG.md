@@ -3,6 +3,55 @@
 All notable changes to the Tronexus stack. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3] - 2026-11-30
+
+Theme: security settings must be verified, not assumed. Lessons from running the stack
+on a public home connection (a 45k-attempt SSH brute-force wave, Oct–Nov 2026).
+
+### Fixed
+- **SSH password login could stay on.** The installer edited `sshd_config`, but sshd keeps
+  the first value it reads and includes `sshd_config.d/*.conf` at the top, so cloud-init's
+  `50-cloud-init.conf` (`PasswordAuthentication yes`) won. Settings now live in
+  `/etc/ssh/sshd_config.d/00-tronexus-hardening.conf`, are tested with `sshd -t`, and the
+  result is checked with `sshd -T`.
+- **fail2ban could be dead or blind without anyone noticing.** The installer now runs
+  `fail2ban-client -t`, stops if the service is not active, matches the journal on
+  Ubuntu's `ssh.service`, ignores localhost, and bans for one week.
+- **Re-running the installer no longer replaces your secrets.** It used to regenerate
+  every secret in `.env` (Postgres password, n8n encryption key, JWT secret), which cuts
+  the stack off from its existing data. An existing `.env` now provides the defaults, its
+  secrets are kept, keys the wizard does not manage are carried over, and the previous
+  file is saved as `.env.bak.<timestamp>`. Secret defaults are never echoed.
+- Wizard answers are assigned with `printf -v` instead of `eval`, and read from the
+  terminal. The docs no longer suggest `curl … | sudo bash`, which fed the script to the
+  wizard's prompts.
+- "Next steps" pulls the model that `litellm/config.yaml` actually uses.
+
+### Added
+- **SSH port** wizard question (`SSH_PORT`, default: the current port), applied with the
+  Ubuntu 24.04 `ssh.socket` procedure; UFW and fail2ban follow the chosen port.
+- **Lockout guard:** the installer asks before disabling password login when the admin
+  user has no authorised SSH key.
+- `.env`: `SSH_PORT`, `OLLAMA_DEFAULT_MODEL`, `F2B_BAN_THRESHOLD`, `GPU_TEMP_THRESHOLD`.
+
+### Changed
+- **`monitor.sh` rewritten.** The report is `✅ Healthy` or `⚠️ Warning` with one line per
+  problem; the LLM summary is gone (it used a hardcoded model and could invent or hide
+  findings). New checks: fail2ban not running, silent sshd jail, SSH offering more than
+  `publickey`, a listener on port 22, HTTPS endpoints, Ollama default model installed, GPU
+  temperature, LiteLLM master key. A reboot by unattended-upgrades is a note, any other
+  reboot a warning, and post-reboot log noise is skipped. No `sudo` (runs from root's cron).
+- **Postgres is excluded from Watchtower** (`com.centurylinklabs.watchtower.enable=false`).
+  Update it by hand, after a backup.
+
+### Upgrade notes (v0.2 to v0.3)
+1. Make sure your SSH key works: `ssh-copy-id <user>@<server>`, then log in with it.
+2. `cd /opt/tronexus && git pull && docker compose up -d` (recreates Postgres with the label).
+3. Re-run `sudo bash scripts/install.sh` from a console or a second open session. It writes
+   the SSH drop-in, the new `jail.local` and the new `.env` keys. Check afterwards:
+   `sudo sshd -T | grep -E '^(port|passwordauthentication)'` and `sudo fail2ban-client status sshd`.
+4. Run `sudo /opt/tronexus/monitor/monitor.sh` once and fix anything it reports.
+
 ## [0.2] - 2026-09-11
 
 Theme: the stack should be up at any time. An update must never become an outage.
