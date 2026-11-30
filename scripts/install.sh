@@ -5,7 +5,7 @@
 # Installs and configures the full Tronexus stack on Ubuntu 24.04 LTS.
 # Run as root or with sudo.
 #
-# Usage:
+# Usage (download first; the wizard is interactive):
 #   curl -fsSL https://tronexus.dev/install.sh -o install.sh && sudo bash install.sh
 #
 # =============================================================================
@@ -28,6 +28,44 @@ warn()  { echo -e "${YELLOW}[WARN]${NC} $1" | tee -a "$LOG_FILE"; }
 error() { echo -e "${RED}[ERROR]${NC} $1" | tee -a "$LOG_FILE"; exit 1; }
 info()  { echo -e "${CYAN}[INFO]${NC} $1" | tee -a "$LOG_FILE"; }
 header(){ echo -e "\n${BOLD}${CYAN}=== $1 ===${NC}\n"; }
+
+# Wizard input. Reads from the terminal so answers never come from a piped
+# script body, and assigns with printf -v so quotes in a value can't break out.
+prompt() {
+    local var=$1
+    local label=$2
+    local default=$3
+    local secret=$4
+    local value
+
+    if [ -n "$default" ] && [ "$secret" = "true" ]; then
+        echo -ne "${CYAN}${label}${NC} [keep current]: "
+    elif [ -n "$default" ]; then
+        echo -ne "${CYAN}${label}${NC} [${default}]: "
+    else
+        echo -ne "${CYAN}${label}${NC}: "
+    fi
+
+    if [ "$secret" = "true" ]; then
+        read -rs value < /dev/tty
+        echo
+    else
+        read -r value < /dev/tty
+    fi
+
+    if [ -z "$value" ] && [ -n "$default" ]; then
+        value="$default"
+    fi
+    printf -v "$var" '%s' "$value"
+}
+
+generate_secret() {
+    openssl rand -hex 32
+}
+
+generate_short_secret() {
+    openssl rand -hex 16
+}
 
 # =============================================================================
 # PREFLIGHT
@@ -73,63 +111,136 @@ log "System packages updated"
 # =============================================================================
 header "Ubuntu Security Hardening"
 
-# SSH hardening
-info "Hardening SSH configuration..."
-SSH_CONFIG="/etc/ssh/sshd_config"
-cp "$SSH_CONFIG" "${SSH_CONFIG}.bak.$(date +%Y%m%d)"
+REAL_USER="${SUDO_USER:-$USER}"
+STAMP=$(date +%Y%m%d-%H%M%S)
 
-declare -A SSH_SETTINGS=(
-    ["PermitRootLogin"]="no"
-    ["PasswordAuthentication"]="no"
-    ["PubkeyAuthentication"]="yes"
-    ["X11Forwarding"]="no"
-    ["MaxAuthTries"]="3"
-    ["LoginGraceTime"]="20"
-    ["AllowTcpForwarding"]="no"
-    ["ClientAliveInterval"]="300"
-    ["ClientAliveCountMax"]="2"
-)
+# SSH access questions come first: the firewall and fail2ban depend on the port.
+CURRENT_SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}')
+CURRENT_SSH_PORT="${CURRENT_SSH_PORT:-22}"
+echo -e "Public SSH on port 22 draws constant brute-force traffic. A different port"
+echo -e "(e.g. 2222) cuts that noise; forward the same port on your router.\n"
+prompt SSH_PORT "SSH port" "$CURRENT_SSH_PORT" false
+if ! [[ "$SSH_PORT" =~ ^[0-9]+$ ]] || [ "$SSH_PORT" -lt 1 ] || [ "$SSH_PORT" -gt 65535 ]; then
+    error "Invalid SSH port: ${SSH_PORT}"
+fi
 
-for key in "${!SSH_SETTINGS[@]}"; do
-    value="${SSH_SETTINGS[$key]}"
-    if grep -q "^${key}" "$SSH_CONFIG"; then
-        sed -i "s/^${key}.*/${key} ${value}/" "$SSH_CONFIG"
-    else
-        echo "${key} ${value}" >> "$SSH_CONFIG"
-    fi
-done
+# Password login is switched off below. Without an authorised key that locks
+# the admin out, so stop and ask instead of finding out on the next login.
+USER_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
+if [ -z "$USER_HOME" ] || ! grep -qsE '^(ssh-|ecdsa-|sk-)' "${USER_HOME}/.ssh/authorized_keys"; then
+    warn "No SSH public key found in ${USER_HOME:-~${REAL_USER}}/.ssh/authorized_keys."
+    warn "Password login will be disabled; without a key you can only log in on the console."
+    prompt CONTINUE_NO_KEY "Continue anyway? [y/N]" "N" false
+    case "${CONTINUE_NO_KEY,,}" in
+        y|yes) warn "Continuing without an SSH key for ${REAL_USER}" ;;
+        *)     error "Aborted. Add your key first: ssh-copy-id ${REAL_USER}@<this-server>" ;;
+    esac
+fi
 
-systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
-log "SSH hardened"
-
-# UFW firewall
+# UFW firewall (opened for the new SSH port before sshd moves to it)
 info "Configuring UFW firewall..."
 ufw --force reset > /dev/null
 ufw default deny incoming > /dev/null
 ufw default allow outgoing > /dev/null
-ufw allow ssh > /dev/null
+ufw allow "${SSH_PORT}/tcp" > /dev/null
 ufw allow 80/tcp > /dev/null
 ufw allow 443/tcp > /dev/null
 ufw --force enable > /dev/null
-log "UFW firewall enabled (SSH, HTTP, HTTPS only)"
+log "UFW firewall enabled (SSH ${SSH_PORT}, HTTP, HTTPS only)"
 
-# fail2ban
+# SSH hardening as a drop-in. sshd keeps the FIRST value it reads for a
+# setting, and sshd_config includes sshd_config.d/*.conf at the top, so a
+# drop-in like cloud-init's 50-cloud-init.conf ("PasswordAuthentication yes")
+# silently beats anything written to sshd_config itself. 00-tronexus sorts first.
+info "Hardening SSH configuration..."
+SSH_DROPIN="/etc/ssh/sshd_config.d/00-tronexus-hardening.conf"
+if ! grep -qE '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config; then
+    warn "/etc/ssh/sshd_config does not include sshd_config.d/; add 'Include /etc/ssh/sshd_config.d/*.conf' at the top"
+fi
+[ -f "$SSH_DROPIN" ] && cp "$SSH_DROPIN" "${SSH_DROPIN}.bak.${STAMP}"
+cat > "$SSH_DROPIN" << SSHD
+# Tronexus SSH hardening — generated by the installer on $(date)
+# Sorted first in sshd_config.d so no later drop-in can override it.
+Port ${SSH_PORT}
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+X11Forwarding no
+MaxAuthTries 3
+LoginGraceTime 20
+AllowTcpForwarding no
+ClientAliveInterval 300
+ClientAliveCountMax 2
+SSHD
+chmod 644 "$SSH_DROPIN"
+
+if ! sshd -t 2>> "$LOG_FILE"; then
+    rm -f "$SSH_DROPIN"
+    [ -f "${SSH_DROPIN}.bak.${STAMP}" ] && mv "${SSH_DROPIN}.bak.${STAMP}" "$SSH_DROPIN"
+    error "sshd rejected the new configuration (see ${LOG_FILE}); SSH left unchanged."
+fi
+
+if [ "$SSH_PORT" != "$CURRENT_SSH_PORT" ]; then
+    # Ubuntu 24.04 starts sshd via ssh.socket; a port change needs the socket
+    # regenerated. Existing sessions stay connected.
+    systemctl daemon-reload
+    if systemctl is-active --quiet ssh.socket; then
+        systemctl restart ssh.socket
+    else
+        systemctl restart ssh
+    fi
+    warn "SSH moved from port ${CURRENT_SSH_PORT} to ${SSH_PORT}. Keep this session open and test: ssh -p ${SSH_PORT} ${REAL_USER}@<this-server>"
+else
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+fi
+
+# Verify what sshd actually enforces, not what we think we wrote.
+EFFECTIVE=$(sshd -T 2>/dev/null)
+if echo "$EFFECTIVE" | grep -qx 'passwordauthentication no' \
+   && echo "$EFFECTIVE" | grep -qx 'permitrootlogin no'; then
+    log "SSH hardened (port ${SSH_PORT}, keys only, no root login)"
+else
+    warn "SSH drop-in written but sshd -T does not show passwordauthentication/permitrootlogin 'no'. Check /etc/ssh/sshd_config.d/."
+fi
+
+# fail2ban. The jail watches ssh.service in the journal (Ubuntu's unit name;
+# the stock filter looks for sshd.service). Localhost is ignored so the
+# monitor's own SSH probe never bans the host.
 info "Configuring fail2ban..."
-cat > /etc/fail2ban/jail.local << 'F2B'
+[ -f /etc/fail2ban/jail.local ] && cp /etc/fail2ban/jail.local "/etc/fail2ban/jail.local.bak.${STAMP}"
+cat > /etc/fail2ban/jail.local << F2B
+# Tronexus fail2ban policy — generated by the installer on $(date)
 [DEFAULT]
-bantime  = 3600
-findtime = 600
+bantime  = 1h
+findtime = 10m
 maxretry = 5
 backend  = systemd
+ignoreip = 127.0.0.1/8 ::1
 
 [sshd]
-enabled  = true
-maxretry = 3
-bantime  = 86400
+enabled      = true
+port         = ${SSH_PORT}
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd
+maxretry     = 3
+bantime      = 1w
 F2B
-systemctl enable fail2ban > /dev/null
-systemctl restart fail2ban > /dev/null
-log "fail2ban configured"
+for override in /etc/fail2ban/jail.d/*.local; do
+    [ -e "$override" ] && warn "fail2ban: ${override} is read after jail.local and may override it"
+done
+# A broken jail file makes fail2ban fail to start, silently, leaving SSH
+# unprotected. Test the config and check the service actually runs.
+if ! fail2ban-client -t >> "$LOG_FILE" 2>&1; then
+    error "fail2ban configuration test failed (see ${LOG_FILE}). Previous file: /etc/fail2ban/jail.local.bak.${STAMP}"
+fi
+systemctl enable fail2ban > /dev/null 2>&1
+systemctl restart fail2ban
+sleep 2
+if systemctl is-active --quiet fail2ban && fail2ban-client status sshd > /dev/null 2>&1; then
+    log "fail2ban running, sshd jail active on port ${SSH_PORT}"
+else
+    error "fail2ban is not running after restart: SSH is unprotected. Check: journalctl -u fail2ban -n 50"
+fi
 
 # Automatic OS updates (policy written after the wizard, see "OS Update Policy")
 info "Enabling unattended-upgrades..."
@@ -193,8 +304,7 @@ else
     log "Docker installed"
 fi
 
-# Add current user to docker group if not root
-REAL_USER="${SUDO_USER:-$USER}"
+# Add current user to docker group if not root (docker group = root-equivalent)
 if [ "$REAL_USER" != "root" ]; then
     usermod -aG docker "$REAL_USER"
     log "Added ${REAL_USER} to docker group"
@@ -224,73 +334,55 @@ header "Configuration Wizard"
 echo -e "Let's configure your Tronexus stack."
 echo -e "Press ${BOLD}Enter${NC} to accept defaults where shown.\n"
 
-prompt() {
-    local var=$1
-    local label=$2
-    local default=$3
-    local secret=$4
-
-    if [ -n "$default" ]; then
-        echo -ne "${CYAN}${label}${NC} [${default}]: "
+# Re-run safety: an existing .env supplies the defaults, and its secrets are
+# KEPT. Regenerating them would lock the stack out of its own data (Postgres
+# password vs. the existing volume, n8n encryption key vs. stored credentials).
+# The file is parsed, not sourced.
+ENV_FILE="${TRONEXUS_DIR}/.env"
+declare -A OLD=()
+if [ -f "$ENV_FILE" ]; then
+    while IFS='=' read -r k v; do
+        [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] && OLD[$k]="$v"
+    done < "$ENV_FILE"
+    info "Existing configuration found: current values are the defaults, secrets are kept"
+fi
+old() { echo "${OLD[$1]:-$2}"; }
+keep_or_generate() {  # VAR generator label
+    if [ -n "${OLD[$1]}" ]; then
+        printf -v "$1" '%s' "${OLD[$1]}"
     else
-        echo -ne "${CYAN}${label}${NC}: "
+        printf -v "$1" '%s' "$($2)"
+        info "Generated $3"
     fi
-
-    if [ "$secret" = "true" ]; then
-        read -rs value
-        echo
-    else
-        read -r value
-    fi
-
-    if [ -z "$value" ] && [ -n "$default" ]; then
-        value="$default"
-    fi
-    eval "$var='$value'"
-}
-
-generate_secret() {
-    openssl rand -hex 32
-}
-
-generate_short_secret() {
-    openssl rand -hex 16
 }
 
 # General
-prompt TRONEXUS_DOMAIN "Your domain (e.g. example.com)" "" false
-prompt TZ "Timezone" "Europe/Amsterdam" false
+prompt TRONEXUS_DOMAIN "Your domain (e.g. example.com)" "$(old TRONEXUS_DOMAIN)" false
+prompt TZ "Timezone" "$(old TZ Europe/Amsterdam)" false
 
 # Postgres
-prompt POSTGRES_USER "Postgres username" "tronexus" false
-prompt POSTGRES_PASSWORD "Postgres password (leave blank to generate)" "" true
+prompt POSTGRES_USER "Postgres username" "$(old POSTGRES_USER tronexus)" false
+prompt POSTGRES_PASSWORD "Postgres password (leave blank to generate)" "$(old POSTGRES_PASSWORD)" true
 if [ -z "$POSTGRES_PASSWORD" ]; then
     POSTGRES_PASSWORD=$(generate_secret)
     info "Generated Postgres password"
 fi
-POSTGRES_DB="tronexus"
+POSTGRES_DB="$(old POSTGRES_DB tronexus)"
 
 # Auth API
-prompt AUTH_GOOGLE_CLIENT_ID "Google OAuth Client ID" "" false
-prompt AUTH_GOOGLE_CLIENT_SECRET "Google OAuth Client Secret" "" true
-AUTH_JWT_SECRET=$(generate_secret)
-info "Generated JWT secret"
+prompt AUTH_GOOGLE_CLIENT_ID "Google OAuth Client ID" "$(old AUTH_GOOGLE_CLIENT_ID)" false
+prompt AUTH_GOOGLE_CLIENT_SECRET "Google OAuth Client Secret" "$(old AUTH_GOOGLE_CLIENT_SECRET)" true
+keep_or_generate AUTH_JWT_SECRET generate_secret "JWT secret"
+AUTH_APP_ID="$(old AUTH_APP_ID)"
 
-# LiteLLM
-LITELLM_MASTER_KEY=$(generate_short_secret)
-info "Generated LiteLLM master key"
-
-# Open WebUI
-WEBUI_SECRET_KEY=$(generate_secret)
-info "Generated WebUI secret key"
-
-# n8n
-N8N_ENCRYPTION_KEY=$(generate_short_secret)
-info "Generated n8n encryption key"
+# LiteLLM, Open WebUI, n8n
+keep_or_generate LITELLM_MASTER_KEY generate_short_secret "LiteLLM master key"
+keep_or_generate WEBUI_SECRET_KEY generate_secret "WebUI secret key"
+keep_or_generate N8N_ENCRYPTION_KEY generate_short_secret "n8n encryption key"
 
 # pgAdmin
-prompt PGADMIN_DEFAULT_EMAIL "pgAdmin admin email" "admin@${TRONEXUS_DOMAIN}" false
-prompt PGADMIN_DEFAULT_PASSWORD "pgAdmin admin password (leave blank to generate)" "" true
+prompt PGADMIN_DEFAULT_EMAIL "pgAdmin admin email" "$(old PGADMIN_DEFAULT_EMAIL "admin@${TRONEXUS_DOMAIN}")" false
+prompt PGADMIN_DEFAULT_PASSWORD "pgAdmin admin password (leave blank to generate)" "$(old PGADMIN_DEFAULT_PASSWORD)" true
 if [ -z "$PGADMIN_DEFAULT_PASSWORD" ]; then
     PGADMIN_DEFAULT_PASSWORD=$(generate_short_secret)
     info "Generated pgAdmin password"
@@ -299,12 +391,12 @@ fi
 # Monitoring
 echo ""
 info "Monitoring (optional — press Enter to skip)"
-prompt TELEGRAM_BOT_TOKEN "Telegram bot token" "" false
-prompt TELEGRAM_CHAT_ID "Telegram chat ID" "" false
+prompt TELEGRAM_BOT_TOKEN "Telegram bot token" "$(old TELEGRAM_BOT_TOKEN)" true
+prompt TELEGRAM_CHAT_ID "Telegram chat ID" "$(old TELEGRAM_CHAT_ID)" false
 
 # Remote inference
 echo ""
-prompt INFERENCE_HOST "Remote inference server IP (leave blank if using local GPU)" "" false
+prompt INFERENCE_HOST "Remote inference server IP (leave blank if using local GPU)" "$(old INFERENCE_HOST)" false
 
 # OS update policy
 echo ""
@@ -316,6 +408,10 @@ case "${AUTO_REBOOT,,}" in
 esac
 AUTO_REBOOT_TIME="${AUTO_REBOOT_TIME:-04:30}"
 
+# Model the stack starts with (also used in litellm/config.yaml). monitor.sh
+# warns until it is pulled.
+OLLAMA_DEFAULT_MODEL="$(old OLLAMA_DEFAULT_MODEL mistral:7b-instruct-q4_K_M)"
+
 # Auth API base URL
 AUTH_API_BASE_URL="https://auth-api.${TRONEXUS_DOMAIN}"
 
@@ -324,7 +420,11 @@ AUTH_API_BASE_URL="https://auth-api.${TRONEXUS_DOMAIN}"
 # =============================================================================
 header "Writing Configuration"
 
-cat > "${TRONEXUS_DIR}/.env" << ENV
+if [ -f "$ENV_FILE" ]; then
+    cp -p "$ENV_FILE" "${ENV_FILE}.bak.${STAMP}"
+    info "Previous .env saved as ${ENV_FILE}.bak.${STAMP}"
+fi
+cat > "$ENV_FILE" << ENV
 # Generated by Tronexus installer on $(date)
 
 # GENERAL
@@ -344,7 +444,7 @@ AUTH_ACCESS_TOKEN_EXPIRE_MINUTES=15
 AUTH_REFRESH_TOKEN_EXPIRE_DAYS=30
 AUTH_API_BASE_URL=${AUTH_API_BASE_URL}
 AUTH_DB_NAME=auth
-AUTH_APP_ID=
+AUTH_APP_ID=${AUTH_APP_ID}
 AUTH_RATE_LIMIT_WINDOW=60
 AUTH_RATE_LIMIT_MAX=20
 AUTH_LOCKOUT_ATTEMPTS=10
@@ -370,11 +470,32 @@ N8N_BASIC_AUTH_PASSWORD=
 PGADMIN_DEFAULT_EMAIL=${PGADMIN_DEFAULT_EMAIL}
 PGADMIN_DEFAULT_PASSWORD=${PGADMIN_DEFAULT_PASSWORD}
 
+# OLLAMA
+OLLAMA_DEFAULT_MODEL=${OLLAMA_DEFAULT_MODEL}
+
+# SSH (monitor.sh checks that sshd listens here and offers keys only)
+SSH_PORT=${SSH_PORT}
+
 # MONITORING
 TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
 TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
 INFERENCE_HOST=${INFERENCE_HOST}
+HANDSHAKE_SCAN_THRESHOLD=$(old HANDSHAKE_SCAN_THRESHOLD 10000)
+ERROR_SIGNATURE_THRESHOLD=$(old ERROR_SIGNATURE_THRESHOLD 5)
+F2B_BAN_THRESHOLD=$(old F2B_BAN_THRESHOLD 30)
+GPU_TEMP_THRESHOLD=$(old GPU_TEMP_THRESHOLD 85)
 ENV
+
+# Carry over anything the wizard does not manage (e.g. OPENAI_API_KEY).
+if [ ${#OLD[@]} -gt 0 ]; then
+    EXTRA=""
+    for k in "${!OLD[@]}"; do
+        grep -q "^${k}=" "$ENV_FILE" || EXTRA+="${k}=${OLD[$k]}"$'\n'
+    done
+    if [ -n "$EXTRA" ]; then
+        printf '\n# Kept from the previous .env\n%s' "$EXTRA" >> "$ENV_FILE"
+    fi
+fi
 
 chmod 600 "${TRONEXUS_DIR}/.env"
 log ".env written and secured"
@@ -449,8 +570,9 @@ echo ""
 echo -e "${YELLOW}${BOLD}Next steps:${NC}"
 echo -e "  1. Ensure DNS records point to this server for all subdomains"
 echo -e "  2. Run the auth bootstrap: cd ${TRONEXUS_DIR} && bash scripts/bootstrap-auth.sh"
-echo -e "  3. Pull your first AI model: docker exec tronexus-ollama ollama pull mistral"
+echo -e "  3. Pull your first AI model: docker exec tronexus-ollama ollama pull ${OLLAMA_DEFAULT_MODEL}"
 echo ""
+echo -e "${YELLOW}SSH:${NC} port ${SSH_PORT}, keys only (/etc/ssh/sshd_config.d/00-tronexus-hardening.conf)"
 echo -e "${YELLOW}OS update policy:${NC} /etc/apt/apt.conf.d/52-tronexus (automatic reboot: ${AUTO_REBOOT})"
 echo -e "${YELLOW}Credentials and secrets are stored in:${NC} ${TRONEXUS_DIR}/.env"
 echo -e "${YELLOW}Installation log:${NC} ${LOG_FILE}"
