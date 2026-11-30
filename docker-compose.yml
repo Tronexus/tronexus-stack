@@ -12,6 +12,8 @@
 #     n8n         -> bump the exact version (no rolling tag published)
 #   ollama stays on :latest on purpose: its API is stable and new models
 #   regularly require the newest release.
+#   postgres is excluded from Watchtower: the database is updated by hand,
+#   after a backup (see CHANGELOG 0.3 / docs "Updates & Reboots").
 # =============================================================================
 
 services:
@@ -34,6 +36,9 @@ services:
     image: postgres:16
     container_name: tronexus-postgres
     restart: always
+    labels:
+      # Never auto-update the database; update by hand after a backup.
+      - com.centurylinklabs.watchtower.enable=false
     env_file:
       - .env
     volumes:
@@ -160,8 +165,9 @@ services:
     environment:
       - WATCHTOWER_SCHEDULE=0 0 3 * * *
       - WATCHTOWER_CLEANUP=true
-      # Updates every pulled image within its pinned tag (see header). Locally
-      # built images (auth) are never touched by Watchtower.
+      # Updates every pulled image within its pinned tag (see header), except
+      # containers labelled watchtower.enable=false (postgres). Locally built
+      # images (auth) are never touched by Watchtower.
     networks:
       - tronexus
 

@@ -24,7 +24,7 @@ A curated, pre-integrated collection of open source services that work together 
 - **Workflow automation** via n8n — AI-powered automations without writing code
 - **Authentication** via Tronexus Auth — Google OAuth, JWT tokens, API keys, role management
 - **Reverse proxy and TLS** via Caddy — automatic HTTPS, zero config
-- **Monitoring and alerts** via a built-in monitor script — Telegram notifications, container health, disk, security
+- **Monitoring and alerts** via a built-in monitor script — a daily Telegram "Healthy" or "Warning" with one line per problem: containers, disk, fail2ban, SSH exposure, HTTPS endpoints, backups, updates
 - **Hardened Ubuntu base** — fail2ban, UFW, SSH hardening, automatic security updates, and audited service configuration out of the box
 - **Remote inference support** — connect a separate GPU machine as your inference backend
 
